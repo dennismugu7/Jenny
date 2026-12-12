@@ -140,6 +140,7 @@ jobs:
                       for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
                           if (!e.getName().equals("word/document.xml")) continue;
                           XmlPullParser p = Xml.newPullParser();
+                          p.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false);
                           p.setInput(z, "UTF-8");
                           StringBuilder s = new StringBuilder();
                           boolean text = false;
