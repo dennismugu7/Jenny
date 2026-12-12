@@ -1,0 +1,229 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/example/wordaudio
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.example.wordaudio'
+              compileSdk 34
+              defaultConfig { applicationId 'com.example.wordaudio'; minSdk 29; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <queries><intent><action android:name="android.intent.action.TTS_SERVICE"/></intent></queries>
+            <application android:label="Word to Audio" android:theme="@android:style/Theme.DeviceDefault.Light">
+              <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|uiMode|keyboardHidden">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/example/wordaudio/MainActivity.java <<'EOF'
+          package com.example.wordaudio;
+
+          import android.app.Activity;
+          import android.content.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.MediaStore;
+          import android.speech.tts.*;
+          import android.util.Xml;
+          import android.view.WindowManager;
+          import android.widget.*;
+          import org.xmlpull.v1.XmlPullParser;
+          import java.io.*;
+          import java.nio.*;
+          import java.nio.file.Files;
+          import java.text.BreakIterator;
+          import java.util.*;
+          import java.util.concurrent.*;
+          import java.util.zip.*;
+
+          public class MainActivity extends Activity {
+              TextToSpeech tts;
+              Spinner voices;
+              TextView status;
+              Button go, test;
+              List<Voice> list = new ArrayList<>();
+              LinkedBlockingQueue<Boolean> done = new LinkedBlockingQueue<>();
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout v = new LinearLayout(this);
+                  v.setOrientation(LinearLayout.VERTICAL);
+                  v.setPadding(40, 80, 40, 40);
+                  v.setFitsSystemWindows(true);
+                  status = new TextView(this);
+                  status.setText("Pick a female voice (use Test voice), then choose a document.");
+                  voices = new Spinner(this);
+                  test = new Button(this);
+                  test.setText("Test voice");
+                  go = new Button(this);
+                  go.setText("Choose Word document");
+                  v.addView(status); v.addView(voices); v.addView(test); v.addView(go);
+                  setContentView(v);
+                  go.setEnabled(false); test.setEnabled(false);
+                  tts = new TextToSpeech(this, s -> runOnUiThread(this::loadVoices));
+                  test.setOnClickListener(x -> {
+                      useVoice();
+                      tts.speak("Hello. This is how I sound.", TextToSpeech.QUEUE_FLUSH, null, "test");
+                  });
+                  go.setOnClickListener(x -> {
+                      Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                      i.addCategory(Intent.CATEGORY_OPENABLE);
+                      i.setType("application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+                      startActivityForResult(i, 1);
+                  });
+              }
+
+              void loadVoices() {
+                  Set<Voice> all = tts.getVoices();
+                  if (all != null) for (Voice x : all)
+                      if (x.getLocale().getLanguage().equals("en") && !x.isNetworkConnectionRequired()
+                              && !x.getFeatures().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED))
+                          list.add(x);
+                  list.sort(Comparator.comparing(Voice::getName));
+                  List<String> names = new ArrayList<>();
+                  for (Voice x : list) names.add(x.getName());
+                  voices.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, names));
+                  if (list.isEmpty()) status.setText("No offline English voice. Install one in phone settings, under Text-to-speech, then reopen.");
+                  else { go.setEnabled(true); test.setEnabled(true); }
+              }
+
+              void useVoice() {
+                  tts.setVoice(list.get(voices.getSelectedItemPosition()));
+                  tts.setSpeechRate(0.8f);
+              }
+
+              void say(String s) { runOnUiThread(() -> status.setText(s)); }
+
+              @Override protected void onActivityResult(int req, int res, Intent data) {
+                  if (res != RESULT_OK || data == null) return;
+                  Uri uri = data.getData();
+                  go.setEnabled(false); test.setEnabled(false);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  useVoice();
+                  tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                      public void onStart(String id) {}
+                      public void onDone(String id) { if (!id.equals("test")) done.add(true); }
+                      public void onError(String id) { if (!id.equals("test")) done.add(false); }
+                  });
+                  new Thread(() -> {
+                      try { convert(uri); }
+                      catch (Exception e) { say("Error: " + e.getMessage()); }
+                      runOnUiThread(() -> { go.setEnabled(true); test.setEnabled(true); });
+                  }).start();
+              }
+
+              List<String> paragraphs(Uri uri) throws Exception {
+                  List<String> out = new ArrayList<>();
+                  try (ZipInputStream z = new ZipInputStream(getContentResolver().openInputStream(uri))) {
+                      for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
+                          if (!e.getName().equals("word/document.xml")) continue;
+                          XmlPullParser p = Xml.newPullParser();
+                          p.setInput(z, "UTF-8");
+                          StringBuilder s = new StringBuilder();
+                          boolean text = false;
+                          for (int t; (t = p.next()) != XmlPullParser.END_DOCUMENT; ) {
+                              if (t == XmlPullParser.START_TAG) {
+                                  if (p.getName().equals("w:t")) text = true;
+                                  if (p.getName().equals("w:tab") || p.getName().equals("w:br")) s.append(' ');
+                              } else if (t == XmlPullParser.TEXT && text) s.append(p.getText());
+                              else if (t == XmlPullParser.END_TAG) {
+                                  if (p.getName().equals("w:t")) text = false;
+                                  if (p.getName().equals("w:p")) {
+                                      if (!s.toString().trim().isEmpty()) out.add(s.toString().trim());
+                                      s.setLength(0);
+                                  }
+                              }
+                          }
+                          break;
+                      }
+                  }
+                  return out;
+              }
+
+              void convert(Uri uri) throws Exception {
+                  List<String> paras = paragraphs(uri);
+                  File part = new File(getCacheDir(), "part.wav"), all = new File(getCacheDir(), "all.wav");
+                  int rate = 0, channels = 1, n = 0;
+                  try (RandomAccessFile out = new RandomAccessFile(all, "rw")) {
+                      out.setLength(0);
+                      out.write(new byte[44]);
+                      int pause = 0;
+                      for (String para : paras) {
+                          BreakIterator it = BreakIterator.getSentenceInstance(Locale.US);
+                          it.setText(para);
+                          for (int a = it.first(), z = it.next(); z != BreakIterator.DONE; a = z, z = it.next()) {
+                              String sentence = para.substring(a, z).trim();
+                              if (!sentence.matches("(?s).*[\\p{L}\\p{N}].*")) continue;
+                              say("Speaking sentence " + (++n));
+                              done.clear();
+                              if (tts.synthesizeToFile(sentence, new Bundle(), part, "s" + n) != TextToSpeech.SUCCESS
+                                      || !Boolean.TRUE.equals(done.poll(120, TimeUnit.SECONDS)))
+                                  throw new IOException("The voice failed on sentence " + n);
+                              ByteBuffer w = ByteBuffer.wrap(Files.readAllBytes(part.toPath())).order(ByteOrder.LITTLE_ENDIAN);
+                              int pos = 12;
+                              while (w.getInt(pos) != 0x61746164) {           // find "data"
+                                  if (w.getInt(pos) == 0x20746d66) {          // "fmt "
+                                      channels = w.getShort(pos + 10);
+                                      rate = w.getInt(pos + 12);
+                                  }
+                                  pos += 8 + w.getInt(pos + 4);
+                              }
+                              int frame = 2 * channels, start = pos + 8, end = w.limit() - (w.limit() - start) % frame;
+                              while (start < end && Math.abs(w.getShort(start)) < 150) start += frame;
+                              while (end > start && Math.abs(w.getShort(end - frame)) < 150) end -= frame;
+                              if (pause > 0) out.write(new byte[(int) ((long) rate * pause / 1000) * frame]);
+                              out.write(w.array(), start, end - start);
+                              pause = 250;
+                          }
+                          if (pause > 0) pause = 10000;
+                      }
+                      if (n == 0) throw new IOException("No text found.");
+                      ByteBuffer h = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN);
+                      h.put("RIFF".getBytes()).putInt((int) out.length() - 8).put("WAVEfmt ".getBytes())
+                       .putInt(16).putShort((short) 1).putShort((short) channels).putInt(rate)
+                       .putInt(rate * channels * 2).putShort((short) (channels * 2)).putShort((short) 16)
+                       .put("data".getBytes()).putInt((int) out.length() - 44);
+                      out.seek(0);
+                      out.write(h.array());
+                  }
+                  ContentValues c = new ContentValues();
+                  String name = "speech_" + System.currentTimeMillis() + ".wav";
+                  c.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                  c.put(MediaStore.MediaColumns.MIME_TYPE, "audio/wav");
+                  Uri target = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, c);
+                  try (OutputStream o = getContentResolver().openOutputStream(target)) {
+                      Files.copy(all.toPath(), o);
+                  }
+                  say("Saved to Downloads: " + name);
+              }
+
+              @Override protected void onDestroy() { tts.shutdown(); super.onDestroy(); }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: word-to-audio-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
