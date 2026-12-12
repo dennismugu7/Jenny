@@ -21,7 +21,7 @@ jobs:
           android {
               namespace 'com.example.wordaudio'
               compileSdk 34
-              defaultConfig { applicationId 'com.example.wordaudio'; minSdk 29; targetSdk 34; versionCode 1; versionName '3.0' }
+              defaultConfig { applicationId 'com.example.wordaudio'; minSdk 29; targetSdk 34; versionCode 1; versionName '3.1' }
           }
           dependencies { implementation 'com.squareup.okhttp3:okhttp:4.12.0' }
           EOF
@@ -147,7 +147,7 @@ jobs:
                       for (Voice x : list) if (x.getName().equals(wanted)) v = x;
                       tts.setVoice(v);
                   }
-                  tts.setSpeechRate(0.8f);
+                  tts.setSpeechRate(1.0f);
               }
 
               static String hex(byte[] b) {
@@ -167,7 +167,7 @@ jobs:
                   String safe = text.replaceAll("[\\x00-\\x08\\x0B-\\x1F]", " ")
                           .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
                   String ssml = "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>"
-                          + "<voice name='en-US-JennyNeural'><prosody rate='-20%'>" + safe + "</prosody></voice></speak>";
+                          + "<voice name='en-US-JennyNeural'>" + safe + "</voice></speak>";
                   okhttp3.Request request = new okhttp3.Request.Builder()
                           .url("https://" + region + ".tts.speech.microsoft.com/cognitiveservices/v1")
                           .header("Ocp-Apim-Subscription-Key", key)
